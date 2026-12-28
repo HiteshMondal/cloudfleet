@@ -3,6 +3,7 @@ Description: CloudFleet multi-tier stack
 Parameters:
   CodeBucket: {Type: String}
   CodeKey: {Type: String}
+  AdminToken: {Type: String, NoEcho: true, MinLength: 16}
   AllowedCidr: {Type: String, Description: Who may open the dashboard}
   Ami: {Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>', Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}
 Resources:
@@ -62,6 +63,25 @@ Resources:
               - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:aws:s3:::${CodeBucket}/*'}
               - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !GetAtt Db.MasterUserSecret.SecretArn}
               - {Effect: Allow, Resource: '*', Action: ['ec2:DescribeVpcs', 'ec2:DescribeSubnets', 'ec2:DescribeSecurityGroups', 'ec2:DescribeInstances', 'rds:DescribeDBInstances', 'elasticloadbalancing:DescribeTargetHealth', 'cloudwatch:GetMetricData', 'cloudwatch:DescribeAlarms']}
+  AdminPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: admin
+      Roles: [!Ref AppRole]
+      PolicyDocument:
+        Statement:
+          - {Effect: Allow, Resource: '*', Action: ['autoscaling:DescribeAutoScalingGroups', 'rds:DescribeDBSnapshots']}
+          - Effect: Allow
+            Action: ['autoscaling:UpdateAutoScalingGroup', 'autoscaling:TerminateInstanceInAutoScalingGroup', 'autoscaling:StartInstanceRefresh']
+            Resource: !Sub 'arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AWS::StackName}-*'
+          - Effect: Allow
+            Action: ['ec2:AuthorizeSecurityGroupIngress', 'ec2:RevokeSecurityGroupIngress']
+            Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSg.GroupId}'
+          - Effect: Allow
+            Action: ['rds:CreateDBSnapshot', 'rds:RebootDBInstance']
+            Resource: [!Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:${Db}', !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:snapshot:cf-*']
+          - {Effect: Allow, Action: 'rds:DeleteDBSnapshot', Resource: !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:snapshot:cf-*'}
+          - {Effect: Allow, Action: 'cloudwatch:PutMetricAlarm', Resource: !Sub 'arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*'}
   WebProfile: {Type: 'AWS::IAM::InstanceProfile', Properties: {Roles: [!Ref WebRole]}}
   AppProfile: {Type: 'AWS::IAM::InstanceProfile', Properties: {Roles: [!Ref AppRole]}}
 
@@ -81,7 +101,7 @@ Resources:
             dnf install -y nginx unzip
             aws s3 cp s3://${CodeBucket}/${CodeKey} /tmp/app.zip
             unzip -o /tmp/app.zip -d /opt/cloudfleet
-            cp /opt/cloudfleet/frontend/index.html /usr/share/nginx/html/
+            cp /opt/cloudfleet/frontend/* /usr/share/nginx/html/
             systemctl enable --now nginx
   AppLt:
     Type: AWS::EC2::LaunchTemplate
@@ -104,6 +124,8 @@ Resources:
             cat > /etc/cloudfleet.env <<EOF
             AWS_REGION=${AWS::Region}
             STACK=${AWS::StackName}
+            ADMIN_TOKEN=${AdminToken}
+            ALB_SG=${AlbSg.GroupId}
             VPC_ID=${Vpc}
             DB_ID=${Db}
             DB_HOST=${Db.Endpoint.Address}

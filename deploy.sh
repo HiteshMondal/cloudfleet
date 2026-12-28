@@ -18,6 +18,7 @@ export AWS_REGION="${2:-ap-south-1}"
 export AWS_PAGER=""
 
 ACC=$(aws sts get-caller-identity --query Account --output text)
+TOKEN=${ADMIN_TOKEN:-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')}
 BUCKET=cloudfleet-code-$ACC-$AWS_REGION
 KEY=app-$(date +%s).zip
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
@@ -30,5 +31,7 @@ aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1 || aws s3 mb "s3://$BUC
 aws s3 cp "$TMP/$KEY" "s3://$BUCKET/$KEY"
 aws cloudformation deploy --stack-name cloudfleet --template-file infra/template.yaml \
   --capabilities CAPABILITY_IAM \
-  --parameter-overrides CodeBucket="$BUCKET" CodeKey="$KEY" AllowedCidr="$CIDR"
+  --parameter-overrides CodeBucket="$BUCKET" CodeKey="$KEY" AllowedCidr="$CIDR" AdminToken="$TOKEN"
 aws cloudformation describe-stacks --stack-name cloudfleet --query "Stacks[0].Outputs[0].OutputValue" --output text
+
+echo "Admin token: $TOKEN"

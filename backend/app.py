@@ -122,5 +122,7 @@ def db_test():
         app.logger.exception("database check failed")
         return jsonify(ok=False, message="Database unreachable. Check the db security group and app logs."), 503
 
+from admin import bp
+app.register_blueprint(bp)
 if __name__ == "__main__":
     app.run(port=8000)

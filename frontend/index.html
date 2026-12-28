@@ -40,7 +40,7 @@ svg{width:100%;display:block}#map{min-width:620px}#map a{cursor:pointer}
 const $=id=>document.getElementById(id);
 const esc=v=>String(v).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const screens={overview:'Architecture',network:'VPC and subnets',deploy:'Deployments',database:'Database',balancer:'Load balancer',monitor:'Monitoring'};
-let I,M,dbMsg='',albMsg='';
+let I,M,dbMsg='',albMsg='',hits={},past=[],hours=1;
 const good=v=>['running','available','healthy','OK'].includes(v);
 const tag=v=>`<span class="tag ${good(v)?'':'bad'}">${esc(v)}</span>`;
 const card=(h,body)=>`<section class="card"><h2>${h}</h2>${body}</section>`;
@@ -65,9 +65,9 @@ const views={
  overview:()=>card('Live traffic path',topology())+`<div class="grid">${stat('Servers running',I.instances.filter(i=>i.state=='running').length,'across two tiers')}${stat('Healthy targets',I.targets.filter(t=>t.health=='healthy').length+' of '+I.targets.length,'behind the load balancer')}${stat('Database',I.db.public?'Exposed':'Private',I.db.multi_az?'Multi-AZ':'Single zone')}</div>`,
  network:()=>card('VPC',`<b class="big">${esc(I.vpc.cidr)}</b><small>${esc(I.vpc.id)} in ${esc(I.region)}</small> ${tag(I.vpc.state)}`)+card('Subnets',table(['Name','Tier','CIDR','Zone'],I.subnets.map(s=>[s.name,s.tier,s.cidr,s.az].map(esc))))+card('Who can reach what',table(['Destination','Port','Allowed from'],I.rules.map(r=>[r.group,r.port,r.source].map(esc)))),
  deploy:()=>card('Servers',table(['Instance','Tier','Zone','Private IP','State'],I.instances.map(i=>[...[i.id,i.tier,i.az,i.ip].map(esc),tag(i.state)])))+card('Ship a new version','<small>Run deploy.sh again. Both tiers are replaced one server at a time.</small>'),
- database:()=>card(esc(I.db.id),table(['Setting','Value'],[['Engine',esc(I.db.engine)],['Endpoint',esc(I.db.endpoint)],['Status',tag(I.db.status)],['Public access',I.db.public?'Yes':'No'],['Encrypted',I.db.encrypted?'Yes':'No']]))+card('Connectivity',`<button onclick="testDb()">Test database connection</button><p>${esc(dbMsg)}</p>`),
- balancer:()=>card('Target health',table(['Tier','Target','Health'],I.targets.map(t=>[esc(t.tier),esc(t.id),tag(t.health)])))+card('Application access',`<button onclick="testApp()">Test application access</button><p>${esc(albMsg)}</p>`),
- monitor:()=>M?`<div class="grid">${M.series.map(spark).join('')}</div>`+card('Alarms',table(['Alarm','State'],M.alarms.map(a=>[esc(a.name),tag(a.state)]))):card('Metrics','Metrics are not available yet.')};
+ database:()=>card(esc(I.db.id),table(['Setting','Value'],[['Engine',esc(I.db.engine)],['Endpoint',esc(I.db.endpoint)],['Status',tag(I.db.status)],['Public access',I.db.public?'Yes':'No'],['Encrypted',I.db.encrypted?'Yes':'No'],['Size',esc(I.db.size)],['Backups kept',esc(I.db.backups)+' days'],['Latest restore point',esc(I.db.restore)]]))+card('Connectivity',`<button onclick="testDb()">Test database connection</button><p>${esc(dbMsg)}</p>`)+(past.length?card('Recent connection checks',table(['Time'],past.map(t=>[new Date(t).toLocaleString()]))):''),
+ balancer:()=>card('Target health',table(['Tier','Target','Health'],I.targets.map(t=>[esc(t.tier),esc(t.id),tag(t.health)])))+card('Application access',`<button onclick="testApp()">Test application access</button><p>${esc(albMsg)}</p>`)+(Object.keys(hits).length?card('Which server answered',table(['App server','Zone','Requests'],Object.entries(hits).map(([s,n])=>[esc(s),esc(I.instances.find(i=>'ip-'+i.ip.replace(/\./g,'-')==s)?.az||'unknown'),n]))):''),
+ monitor:()=>M?card('Time range',[1,6,24].map(h=>`<button onclick="setRange(${h})" aria-pressed="${h==hours}" style="margin-right:8px;opacity:${h==hours?1:.5}">${h} h</button>`).join('')+`<p><small>Each point covers ${hours*5} minutes.</small></p>`)+`<div class="grid">${M.series.map(spark).join('')}</div>`+card('Alarms',table(['Alarm','State'],M.alarms.map(a=>[esc(a.name),tag(a.state)]))):card('Metrics','Metrics are not available yet.')};
 function render(){
  const k=views[location.hash.slice(1)]?location.hash.slice(1):'overview';
  $('nav').innerHTML=Object.entries(screens).map(([id,n])=>`<a href="#${id}" class="${id==k?'on':''}">${n}</a>`).join('');
@@ -81,15 +81,16 @@ function render(){
 }
 async function get(u){const r=await fetch(u,{signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status);return r.json()}
 async function load(){
- try{I=await get('/api/infra');M=await get('/api/metrics').catch(()=>null);
+ try{I=await get('/api/infra');M=await get('/api/metrics?hours='+hours).catch(()=>null);
   $('status').textContent=(I.mode=='demo'?'Demo data, not your AWS account. ':'Live from AWS. ')+'Updated '+new Date().toLocaleTimeString()}
  catch(e){$('status').textContent='Could not load infrastructure. Check the app server logs. Retrying in 30 seconds.'}
  render()}
 async function testDb(){dbMsg='Testing…';render();
- try{const r=await (await fetch('/api/db-test',{method:'POST'})).json();dbMsg=r.message+(r.ok?` (${r.ms} ms)`:'')}catch(e){dbMsg='No response from the app tier.'}render()}
-async function testApp(){albMsg='Testing…';render();let ok=0;const t=performance.now();
- for(let i=0;i<5;i++)try{await get('/api/health');ok++}catch(e){}
- albMsg=`${ok} of 5 requests succeeded, ${Math.round((performance.now()-t)/5)} ms average.`;render()}
+ try{const r=await (await fetch('/api/db-test',{method:'POST'})).json();past=r.history||past;dbMsg=r.message+(r.ok?` (${r.ms} ms)`:'')}catch(e){dbMsg='No response from the app tier.'}render()}
+async function testApp(){albMsg='Testing…';render();let ok=0;hits={};const t=performance.now();
+ for(let i=0;i<12;i++)try{const s=(await get('/api/health')).server||'unknown';ok++;hits[s]=(hits[s]||0)+1}catch(e){}
+ albMsg=`${ok} of 12 requests succeeded, ${Math.round((performance.now()-t)/12)} ms average.`;render()}
+function setRange(h){hours=h;load()}
 addEventListener('hashchange',render);render();load();setInterval(load,30000);
 </script>
 <script id="features">
@@ -114,7 +115,7 @@ function steps(){const n=t=>I.subnets.filter(s=>s.tier==t).length;return [
  ['Deploy web and app servers',up('web').length>1&&up('app').length>1,'deploy'],
  ['Connect the private database (run the connection test)',!I.db.public&&/succeeded|Demo result/.test(dbMsg),'database'],
  ['Configure load balancing',I.targets.length>3&&I.targets.every(t=>t.health=='healthy'),'balancer'],
- ['Test application access',/^5 of 5/.test(albMsg),'balancer'],
+ ['Test application access',/^12 of 12/.test(albMsg),'balancer'],
  ['Monitor the infrastructure (all alarms OK)',!!M&&M.alarms.length>0&&M.alarms.every(a=>a.state=='OK'),'monitor']]}
 views.guide=()=>{const s=steps(),d=s.filter(x=>x[1]).length;return card(`${d} of ${s.length} steps complete`,`<progress max="${s.length}" value="${d}" style="width:100%"></progress>`+table(['Step','Status',''],s.map((x,i)=>[`${i+1}. ${x[0]}`,mark(x[1],'Done','Pending'),`<a href="#${x[2]}" style="color:var(--cyan)">Open</a>`])))};
 views.security=()=>{const a=audit();return card(`${a.filter(x=>x[1]).length} of ${a.length} checks passed`,table(['Check','Result','How to fix'],a.map(x=>[x[0],mark(x[1],'Pass','Fail'),x[1]?'':x[2]])))};

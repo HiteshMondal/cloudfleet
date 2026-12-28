@@ -1,7 +1,7 @@
 import json, os, time, datetime as dt
 from flask import Flask, jsonify
 
-DEMO = os.getenv("DEMO") == "1"
+DEMO = not os.getenv("VPC_ID")  # sample data unless on the AWS servers
 E = os.environ.get
 app = Flask(__name__, static_folder="../frontend", static_url_path="")
 

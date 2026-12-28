@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Secrets: never commit these
+.env
+.env.*
+*.pem
+*.key
+credentials
+.aws/
+
+# Archives and logs
+*.zip
+*.log
+
+# Editor and system files
+.vscode/
+.idea/
+.DS_Store
+*:Zone.Identifier

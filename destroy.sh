@@ -1,7 +1,8 @@
-#!/usr/bin/env bash
-# Usage: ./destroy.sh [region]
-set -euo pipefail
-export AWS_REGION=${1:-ap-south-1}
+#!/bin/sh
+# Usage: sh destroy.sh [region]
+set -eu
+command -v aws >/dev/null 2>&1 || { echo "Install AWS CLI v2, then run: aws configure" >&2; exit 1; }
+export AWS_REGION="${1:-ap-south-1}"
 export AWS_PAGER=""
 STACK=cloudfleet
 ACC=$(aws sts get-caller-identity --query Account --output text)
@@ -9,8 +10,9 @@ BUCKET=cloudfleet-code-$ACC-$AWS_REGION
 
 echo "This deletes stack '$STACK', its database and snapshots, and bucket $BUCKET"
 echo "in account $ACC, region $AWS_REGION. It cannot be undone."
-read -rp "Type DELETE to continue: " ANSWER
-[[ $ANSWER == DELETE ]] || { echo "Cancelled."; exit 1; }
+printf 'Type DELETE to continue: '
+read -r ANSWER || ANSWER=
+[ "$ANSWER" = DELETE ] || { echo "Cancelled."; exit 1; }
 
 echo "Deleting the stack (this takes several minutes)..."
 aws cloudformation delete-stack --stack-name "$STACK"

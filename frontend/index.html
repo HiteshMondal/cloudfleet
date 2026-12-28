@@ -91,4 +91,51 @@ async function testApp(){albMsg='Testing…';render();let ok=0;const t=performan
  for(let i=0;i<5;i++)try{await get('/api/health');ok++}catch(e){}
  albMsg=`${ok} of 5 requests succeeded, ${Math.round((performance.now()-t)/5)} ms average.`;render()}
 addEventListener('hashchange',render);render();load();setInterval(load,30000);
-</script></body></html>
+</script>
+<script id="features">
+Object.assign(screens,{guide:'Setup progress',security:'Security checks',activity:'Recent changes'});
+const changes=[];let last=null;
+const mark=(ok,yes,no)=>`<span class="tag ${ok?'':'bad'}">${ok?yes:no}</span>`;
+const up=t=>I.instances.filter(i=>i.tier==t&&i.state=='running');
+const only=(group,src)=>{const r=I.rules.filter(x=>x.group==group);return r.length>0&&r.every(x=>x.source==src)};
+function audit(){return [
+ ['Database has no public access',!I.db.public,'Turn off public access on RDS.'],
+ ['Database storage is encrypted',I.db.encrypted,'Enable RDS encryption.'],
+ ['Database has a standby in a second zone',I.db.multi_az,'Enable Multi-AZ.'],
+ ['Database accepts only app servers',only('db','app'),'Limit port 5432 to the app security group.'],
+ ['App servers accept only the load balancer',only('app','alb'),'Limit port 8000 to the ALB security group.'],
+ ['Web servers accept only the load balancer',only('web','alb'),'Limit port 80 to the ALB security group.'],
+ ['Dashboard is closed to the public internet',!I.rules.some(r=>r.group=='alb'&&r.source=='0.0.0.0/0'),'Redeploy with your own IP.'],
+ ['Web and app tiers each span two zones',['web','app'].every(t=>new Set(up(t).map(i=>i.az)).size>1),'Check the Auto Scaling groups.'],
+ ['Traffic to the load balancer uses HTTPS',I.rules.some(r=>r.group=='alb'&&r.port==443),'Needs a domain, a certificate and a 443 listener.']]}
+function steps(){const n=t=>I.subnets.filter(s=>s.tier==t).length;return [
+ ['Create the network',I.vpc.state=='available','network'],
+ ['Configure public and private subnets',['public','app','db'].every(t=>n(t)>1),'network'],
+ ['Deploy web and app servers',up('web').length>1&&up('app').length>1,'deploy'],
+ ['Connect the private database (run the connection test)',!I.db.public&&/succeeded|Demo result/.test(dbMsg),'database'],
+ ['Configure load balancing',I.targets.length>3&&I.targets.every(t=>t.health=='healthy'),'balancer'],
+ ['Test application access',/^5 of 5/.test(albMsg),'balancer'],
+ ['Monitor the infrastructure (all alarms OK)',!!M&&M.alarms.length>0&&M.alarms.every(a=>a.state=='OK'),'monitor']]}
+views.guide=()=>{const s=steps(),d=s.filter(x=>x[1]).length;return card(`${d} of ${s.length} steps complete`,`<progress max="${s.length}" value="${d}" style="width:100%"></progress>`+table(['Step','Status',''],s.map((x,i)=>[`${i+1}. ${x[0]}`,mark(x[1],'Done','Pending'),`<a href="#${x[2]}" style="color:var(--cyan)">Open</a>`])))};
+views.security=()=>{const a=audit();return card(`${a.filter(x=>x[1]).length} of ${a.length} checks passed`,table(['Check','Result','How to fix'],a.map(x=>[x[0],mark(x[1],'Pass','Fail'),x[1]?'':x[2]])))};
+views.activity=()=>card('Changes since you opened this page',changes.length?table(['Time','Resource','Change'],changes.map(c=>c.map(esc))):'<small>No changes yet. Server, target, database and alarm changes appear here.</small>');
+function track(){
+ if(!I)return;
+ const now=new Map([['Database',I.db.status],...I.instances.map(i=>[`Server ${i.id}`,i.state]),...I.targets.map(t=>[`Target ${t.tier} ${t.id}`,t.health]),...(M?M.alarms.map(a=>[`Alarm ${a.name}`,a.state]):[])]);
+ if(last){const time=new Date().toLocaleTimeString();
+  for(const k of new Set([...last.keys(),...now.keys()])){
+   if(!M&&k.startsWith('Alarm'))continue;
+   const a=last.get(k)||'not present',b=now.get(k)||'removed';
+   if(a!=b)changes.unshift([time,k,`${a} to ${b}`])}
+  changes.splice(50)}
+ last=now;render()}
+function report(){
+ if(!I)return;
+ const data={generated:new Date().toISOString(),infrastructure:I,metrics:M,security:audit().map(x=>({check:x[0],passed:!!x[1]})),changes};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+ a.download='cloudfleet-report.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+$('score').insertAdjacentHTML('beforebegin','<div style="margin-left:auto;display:flex;gap:10px"><button onclick="load()">Refresh now</button><button onclick="report()">Download report</button></div>');
+new MutationObserver(track).observe($('status'),{childList:true});
+track();render();
+</script>
+</body></html>

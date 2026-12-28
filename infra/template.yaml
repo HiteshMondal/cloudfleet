@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFleet multi-tier stack
+Parameters:
+  CodeBucket: {Type: String}
+  CodeKey: {Type: String}
+  AllowedCidr: {Type: String, Description: Who may open the dashboard}
+  Ami: {Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>', Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}
+Resources:
+  Vpc: {Type: 'AWS::EC2::VPC', Properties: {CidrBlock: 10.20.0.0/16, EnableDnsHostnames: true, Tags: [{Key: Name, Value: !Ref AWS::StackName}]}}
+  Igw: {Type: 'AWS::EC2::InternetGateway'}
+  Attach: {Type: 'AWS::EC2::VPCGatewayAttachment', Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}}
+  PubA: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.1.0/24, AvailabilityZone: !Select [0, !GetAZs ''], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: public-a}, {Key: Tier, Value: public}]}}
+  PubB: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.2.0/24, AvailabilityZone: !Select [1, !GetAZs ''], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: public-b}, {Key: Tier, Value: public}]}}
+  AppA: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.11.0/24, AvailabilityZone: !Select [0, !GetAZs ''], Tags: [{Key: Name, Value: app-a}, {Key: Tier, Value: app}]}}
+  AppB: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.12.0/24, AvailabilityZone: !Select [1, !GetAZs ''], Tags: [{Key: Name, Value: app-b}, {Key: Tier, Value: app}]}}
+  DbA: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.21.0/24, AvailabilityZone: !Select [0, !GetAZs ''], Tags: [{Key: Name, Value: db-a}, {Key: Tier, Value: db}]}}
+  DbB: {Type: 'AWS::EC2::Subnet', Properties: {VpcId: !Ref Vpc, CidrBlock: 10.20.22.0/24, AvailabilityZone: !Select [1, !GetAZs ''], Tags: [{Key: Name, Value: db-b}, {Key: Tier, Value: db}]}}
+  PubRt: {Type: 'AWS::EC2::RouteTable', Properties: {VpcId: !Ref Vpc}}
+  PubRoute: {Type: 'AWS::EC2::Route', DependsOn: Attach, Properties: {RouteTableId: !Ref PubRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}}
+  PubAR: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref PubA, RouteTableId: !Ref PubRt}}
+  PubBR: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref PubB, RouteTableId: !Ref PubRt}}
+  Eip: {Type: 'AWS::EC2::EIP', DependsOn: Attach, Properties: {Domain: vpc}}
+  Nat: {Type: 'AWS::EC2::NatGateway', Properties: {AllocationId: !GetAtt Eip.AllocationId, SubnetId: !Ref PubA}}
+  AppRt: {Type: 'AWS::EC2::RouteTable', Properties: {VpcId: !Ref Vpc}}
+  AppRoute: {Type: 'AWS::EC2::Route', Properties: {RouteTableId: !Ref AppRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}}
+  AppAR: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref AppA, RouteTableId: !Ref AppRt}}
+  AppBR: {Type: 'AWS::EC2::SubnetRouteTableAssociation', Properties: {SubnetId: !Ref AppB, RouteTableId: !Ref AppRt}}
+
+  AlbSg: {Type: 'AWS::EC2::SecurityGroup', Properties: {GroupDescription: alb, VpcId: !Ref Vpc, Tags: [{Key: Tier, Value: alb}], SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCidr}]}}
+  WebSg: {Type: 'AWS::EC2::SecurityGroup', Properties: {GroupDescription: web, VpcId: !Ref Vpc, Tags: [{Key: Tier, Value: web}], SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSg}]}}
+  AppSg: {Type: 'AWS::EC2::SecurityGroup', Properties: {GroupDescription: app, VpcId: !Ref Vpc, Tags: [{Key: Tier, Value: app}], SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref AlbSg}]}}
+  DbSg: {Type: 'AWS::EC2::SecurityGroup', Properties: {GroupDescription: db, VpcId: !Ref Vpc, Tags: [{Key: Tier, Value: db}], SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSg}]}}
+
+  DbSubnets: {Type: 'AWS::RDS::DBSubnetGroup', Properties: {DBSubnetGroupDescription: private, SubnetIds: [!Ref DbA, !Ref DbB]}}
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties: {Engine: postgres, DBInstanceClass: db.t4g.micro, AllocatedStorage: '20', DBName: cloudfleet, MasterUsername: fleetadmin, ManageMasterUserPassword: true, MultiAZ: true, StorageEncrypted: true, BackupRetentionPeriod: 7, PubliclyAccessible: false, DBSubnetGroupName: !Ref DbSubnets, VPCSecurityGroups: [!Ref DbSg]}
+
+  Alb: {Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer', DependsOn: PubRoute, Properties: {Subnets: [!Ref PubA, !Ref PubB], SecurityGroups: [!Ref AlbSg]}}
+  WebTg: {Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties: {VpcId: !Ref Vpc, Port: 80, Protocol: HTTP, HealthCheckPath: /}}
+  AppTg: {Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties: {VpcId: !Ref Vpc, Port: 8000, Protocol: HTTP, HealthCheckPath: /api/health}}
+  Listener: {Type: 'AWS::ElasticLoadBalancingV2::Listener', Properties: {LoadBalancerArn: !Ref Alb, Port: 80, Protocol: HTTP, DefaultActions: [{Type: forward, TargetGroupArn: !Ref WebTg}]}}
+  ApiRule: {Type: 'AWS::ElasticLoadBalancingV2::ListenerRule', Properties: {ListenerArn: !Ref Listener, Priority: 10, Conditions: [{Field: path-pattern, Values: ['/api/*']}], Actions: [{Type: forward, TargetGroupArn: !Ref AppTg}]}}
+
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]}
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies: [{PolicyName: code, PolicyDocument: {Statement: [{Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:aws:s3:::${CodeBucket}/*'}]}}]
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]}
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Statement:
+              - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:aws:s3:::${CodeBucket}/*'}
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !GetAtt Db.MasterUserSecret.SecretArn}
+              - {Effect: Allow, Resource: '*', Action: ['ec2:DescribeVpcs', 'ec2:DescribeSubnets', 'ec2:DescribeSecurityGroups', 'ec2:DescribeInstances', 'rds:DescribeDBInstances', 'elasticloadbalancing:DescribeTargetHealth', 'cloudwatch:GetMetricData', 'cloudwatch:DescribeAlarms']}
+  WebProfile: {Type: 'AWS::IAM::InstanceProfile', Properties: {Roles: [!Ref WebRole]}}
+  AppProfile: {Type: 'AWS::IAM::InstanceProfile', Properties: {Roles: [!Ref AppRole]}}
+
+  WebLt:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Ami
+        InstanceType: t3.micro
+        IamInstanceProfile: {Arn: !GetAtt WebProfile.Arn}
+        SecurityGroupIds: [!Ref WebSg]
+        MetadataOptions: {HttpTokens: required}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y nginx unzip
+            aws s3 cp s3://${CodeBucket}/${CodeKey} /tmp/app.zip
+            unzip -o /tmp/app.zip -d /opt/cloudfleet
+            cp /opt/cloudfleet/frontend/index.html /usr/share/nginx/html/
+            systemctl enable --now nginx
+  AppLt:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Ami
+        InstanceType: t3.micro
+        IamInstanceProfile: {Arn: !GetAtt AppProfile.Arn}
+        SecurityGroupIds: [!Ref AppSg]
+        MetadataOptions: {HttpTokens: required}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y python3-pip unzip
+            aws s3 cp s3://${CodeBucket}/${CodeKey} /tmp/app.zip
+            unzip -o /tmp/app.zip -d /opt/cloudfleet
+            python3 -m venv /opt/venv
+            /opt/venv/bin/pip install -r /opt/cloudfleet/backend/requirements.txt
+            cat > /etc/cloudfleet.env <<EOF
+            AWS_REGION=${AWS::Region}
+            STACK=${AWS::StackName}
+            VPC_ID=${Vpc}
+            DB_ID=${Db}
+            DB_HOST=${Db.Endpoint.Address}
+            DB_SECRET=${Db.MasterUserSecret.SecretArn}
+            WEB_TG=${WebTg}
+            APP_TG=${AppTg}
+            ALB_NAME=${Alb.LoadBalancerFullName}
+            WEB_ASG=${AWS::StackName}-web
+            APP_ASG=${AWS::StackName}-app
+            EOF
+            cat > /etc/systemd/system/cloudfleet.service <<EOF
+            [Unit]
+            After=network-online.target
+            [Service]
+            User=nobody
+            EnvironmentFile=/etc/cloudfleet.env
+            WorkingDirectory=/opt/cloudfleet/backend
+            ExecStart=/opt/venv/bin/gunicorn -w 2 -b 0.0.0.0:8000 app:app
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl enable --now cloudfleet
+
+  WebAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PubRoute, PubAR, PubBR]
+    UpdatePolicy: {AutoScalingRollingUpdate: {MinInstancesInService: 1, MaxBatchSize: 1, PauseTime: PT3M}}
+    Properties: {AutoScalingGroupName: !Sub '${AWS::StackName}-web', MinSize: '2', MaxSize: '4', VPCZoneIdentifier: [!Ref PubA, !Ref PubB], LaunchTemplate: {LaunchTemplateId: !Ref WebLt, Version: !GetAtt WebLt.LatestVersionNumber}, TargetGroupARNs: [!Ref WebTg], HealthCheckType: ELB, HealthCheckGracePeriod: 300, Tags: [{Key: Tier, Value: web, PropagateAtLaunch: true}]}
+  AppAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [AppRoute, AppAR, AppBR]
+    UpdatePolicy: {AutoScalingRollingUpdate: {MinInstancesInService: 1, MaxBatchSize: 1, PauseTime: PT5M}}
+    Properties: {AutoScalingGroupName: !Sub '${AWS::StackName}-app', MinSize: '2', MaxSize: '4', VPCZoneIdentifier: [!Ref AppA, !Ref AppB], LaunchTemplate: {LaunchTemplateId: !Ref AppLt, Version: !GetAtt AppLt.LatestVersionNumber}, TargetGroupARNs: [!Ref AppTg], HealthCheckType: ELB, HealthCheckGracePeriod: 300, Tags: [{Key: Tier, Value: app, PropagateAtLaunch: true}]}
+  AppScaling: {Type: 'AWS::AutoScaling::ScalingPolicy', Properties: {AutoScalingGroupName: !Ref AppAsg, PolicyType: TargetTrackingScaling, TargetTrackingConfiguration: {PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}, TargetValue: 60}}}
+
+  DbCpuAlarm: {Type: 'AWS::CloudWatch::Alarm', Properties: {AlarmName: !Sub '${AWS::StackName}-db-high-cpu', Namespace: AWS/RDS, MetricName: CPUUtilization, Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Db}], Statistic: Average, Period: 300, EvaluationPeriods: 2, Threshold: 80, ComparisonOperator: GreaterThanThreshold}}
+  HostAlarm: {Type: 'AWS::CloudWatch::Alarm', Properties: {AlarmName: !Sub '${AWS::StackName}-unhealthy-app-hosts', Namespace: AWS/ApplicationELB, MetricName: UnHealthyHostCount, Dimensions: [{Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}, {Name: TargetGroup, Value: !GetAtt AppTg.TargetGroupFullName}], Statistic: Maximum, Period: 60, EvaluationPeriods: 3, Threshold: 0, ComparisonOperator: GreaterThanThreshold, TreatMissingData: notBreaching}}
+Outputs:
+  Url: {Value: !Sub 'http://${Alb.DNSName}'}
